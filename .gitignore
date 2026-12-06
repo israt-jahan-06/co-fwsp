@@ -1,0 +1,6 @@
+env
+.env
+pycache
+.pytest_cache
+*.pyc
+*.egg-info
