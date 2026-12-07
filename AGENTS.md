@@ -209,3 +209,192 @@ To prove `Co-FWSP*` generalizes to arbitrary behavioral traits beyond the initia
 6. **$T_6$ Conciseness / Anti-Fluff Steering:** Eliminating bloated preamble and filler on general QA/summarization (`AlpacaEval`-style open-ended queries) while preserving factual completeness.
 
 *(Compute Impact: ~3 GPU-hours in a modular **NB-5**, bringing total project compute to **~23 GPU-hours**—still comfortably within Kaggle’s 30 GPU-hour weekly quota.)*
+
+# New Experiments
+
+* **Part A (Track 1 — Viability of Backprop-Free Superficial SFT):** Tests whether a raw pretrained Base LLM can be compiled into a working special-token, chat-template Assistant (`Base -> Chat`) with **zero backpropagation and zero external teacher**.
+* **Part B (Track 2 — Stress-Testing `Co-FWSP`'s $K \ge 2$ Hypotheses):** Directly measures whether **Layer Crowding**, **Data-Metric Cross-Talk**, and **Nonlinear Cascade Drift** actually occur at practically painful magnitudes, or if naive FWSP already works.
+
+---
+
+# Global Implementation & Numerical Guardrails (Read Before Coding)
+
+Every bug in forward-only weight editing comes from four subtle details. Enforce these across both parts:
+
+1. **Untie `lm_head` Explicitly:** On `Qwen2.5-3B-Base` and `Qwen3-4B-Base`, `tie_word_embeddings=True` by default. Editing `lm_head.weight[t_end, :]` will corrupt `embed_tokens.weight[t_end, :]` unless you first run:
+   ```python
+   model.lm_head.weight = torch.nn.Parameter(model.lm_head.weight.detach().clone())
+   ```
+2. **Exact Matrix Orientation & `float32` Algebra:** Model forward passes run in `float16` (or `bfloat16`), **all** covariances, Gram matrices, Cholesky solves, and SVDs run strictly in `torch.float32`. For any linear layer $W_\ell \in \mathbb{R}^{d_{\text{out}} \times d_{\text{in}}}$ and cached input column matrix $H_\ell \in \mathbb{R}^{d_{\text{in}} \times N}$:
+   * `self_attn.o_proj`: $d_{\text{out}} = d_{\text{in}} = d$ (e.g., $2048$ on `Qwen2.5-3B` $\implies$ Gram matrix is `16 MB`, solves in ~20 ms).
+   * `mlp.down_proj`: $d_{\text{out}} = d,\; d_{\text{in}} = d_{\text{ff}}$ (e.g., $11008$ $\implies$ Gram matrix is `484 MB` in `float32`, solves via `torch.linalg.solve` in ~1.5 s on T4).
+3. **Token-Count Normalization + Trace-Scaled Shrinkage:** Never sum raw $H H^\top$ across datasets of different lengths. Always normalize by token count $N$:
+   $$C = \frac{1}{N} H H^\top, \qquad \gamma = \beta \cdot \frac{\operatorname{tr}(C)}{d_{\text{in}}} \quad (\beta \in \{0.01, 0.05, 0.1\})$$
+   This makes every regularization hyperparameter ($\mu, \beta$) completely invariant to sample size and layer scale.
+4. **Hook Input to `lm_head` (Post-RMSNorm):** Always capture `lm_head` inputs via a `forward_pre_hook` on `model.lm_head` (after final RMSNorm), never raw final-block residuals.
+
+---
+
+# Part A: Mathematical Blueprint & Experiment for Backprop-Free Superficial SFT (`Base -> Chat`)
+
+## A.1 Subject Model & Zero-Leakage Data
+* **Subject Model:** `Qwen2.5-3B-Base` (pure pretrained Base model; fast on a single T4, already has `<|im_start|>` = `151644` and `<|im_end|>` = `151645` in its vocabulary without Instruct tuning) — optionally replicated on `Qwen3-4B-Base`.
+* **Calibration / Fit Data (No Gradients):**
+  * $\mathcal{D}_{\text{sft}}$: **128** clean single-turn `(instruction, response)` pairs from `Alpaca-cleaned` (40–180 response tokens each).
+  * $\mathcal{D}_0$ (Protected Pretraining Distribution): **128** raw text chunks (256 tokens each, $N_0 \approx 32{,}768$ tokens) from `WikiText-2` train split.
+* **Held-Out Evaluation Data:**
+  * $\mathcal{D}_{\text{chat\_eval}}$: **50** unseen prompts (25 `MT-Bench` Turn-1 + 25 diverse `AlpacaEval` prompts).
+  * $\mathcal{D}_{\text{col}}$ (Collateral Check): `WikiText-2` test PPL (50 chunks) + `MMLU` 5-shot (200 stratified questions) + `GSM8K` 4-shot (100 questions).
+
+---
+
+## A.2 Exact Mathematical Formulation of the 3 SFT Circuits
+
+### Circuit 1 — Special-Token Input Anchoring (Zero-Backprop Embedding Init)
+Raw Base models barely see `<|im_start|>` / `<|im_end|>` in chat contexts. After untying `lm_head`, anchor the input embeddings analytically to natural pretraining turn delimiters:
+$$E[\text{<|im\_start|>}] \leftarrow \frac{\bar{n}_E}{\Vert \bar{e}_{\text{delim}} \Vert_2} \, \bar{e}_{\text{delim}}, \qquad \bar{e}_{\text{delim}} = \frac{1}{|S|} \sum_{s \in S} E[s]$$
+where $S = \{\text{"\textbackslash n\textbackslash n"}, \text{"\#\#\#"}, \text{":"}\}$ and $\bar{n}_E$ is the mean vocabulary embedding norm. *(Ablate: anchored vs. untouched raw embeddings.)*
+
+### Circuit 2 — End-of-Turn Stop Gate on `lm_head[t_end, :]`
+Run $\mathcal{D}_{\text{sft}}$ formatted with the bare chat template `[<|im_start|>user\n{x}<|im_end|>\n<|im_start|>assistant\n{y}]` through the model and hook post-RMSNorm states $h \in \mathbb{R}^d$ entering `lm_head`:
+* **Stop States ($H_+ \in \mathbb{R}^{d \times N_+}$):** Exact final token of each response $y_i$ ($N_+ = 128$, where next token must be $t_{\text{end}} =$ `<|im_end|>`).
+* **Continue States ($H_- \in \mathbb{R}^{d \times N_-}$):** 16 randomly sampled interior tokens per response $y_i$ plus random tokens from $\mathcal{D}_0$ ($N_- \approx 4{,}096$).
+
+**Important Math Catch (`lm_head` has `bias=False`!):** Because `lm_head` has no bias term, simply adding $\alpha d_{\text{stop}}^\top$ (vanilla FWSP `Protected FisherGate`) can fail to clear the dynamic max competing logit $s_{\text{top}}(h) = \max_{v \neq t_{\text{end}}} W_{\text{head}}[v,:]^\top h$. Therefore, test **BOTH** closed-form readout operators head-to-head:
+
+1. **Operator 2a — Vanilla FWSP `Protected FisherGate`:**
+   $$\Delta\mu = \bar{h}_+ - \bar{h}_-, \qquad C_- = \text{Cov}(H_-) + \gamma I_d, \qquad v_F = C_-^{-1} \Delta\mu$$
+   $$d_{\text{stop}} = \frac{(I_d - U_r U_r^\top) v_F}{\Vert (I_d - U_r U_r^\top) v_F \Vert_2}, \qquad w_{\text{end}} \leftarrow w_{\text{end},0} + \alpha \, d_{\text{stop}}$$
+   where $U_r \in \mathbb{R}^{d \times r}$ ($r=64$) are top-$r$ PCs of $H_-$, and $\alpha$ is swept on a 9-point grid over 32 validation prompts.
+2. **Operator 2b — Margin-Targeted Closed-Form Ridge Readout (Handles `bias=False` Directly!):**
+   Define target logits $y_+(h) = s_{\text{top}}(h) + m$ for $h \in H_+$ and $y_-(h) = s_{\text{top}}(h) - m$ for $h \in H_-$ (margin $m \in \{3.0, 5.0\}$). Solve directly for the exact row vector $w_{\text{end}}^* \in \mathbb{R}^d$:
+   $$\min_{w \in \mathbb{R}^d} \; \frac{1}{N_+} \sum_{h \in H_+} \left(w^\top h - y_+(h)\right)^2 + \frac{\omega_-}{N_-} \sum_{h \in H_-} \left(w^\top h - y_-(h)\right)^2 + \lambda \Vert w - w_{\text{end},0} \Vert_2^2$$
+   Exact closed-form solution via `torch.linalg.solve` on a $d \times d$ system:
+   $$\left(\frac{1}{N_+} H_+ H_+^\top + \frac{\omega_-}{N_-} H_- H_-^\top + \lambda I_d\right) w_{\text{end}}^* = \frac{1}{N_+} H_+ y_+ + \frac{\omega_-}{N_-} H_- y_- + \lambda w_{\text{end},0}$$
+
+### Circuit 3 — Self-Prompted "URIAL-to-Weights" Cascade $\mathcal{O}_4$ Compilation
+We obtain intermediate-layer targets **without an external teacher** by using the frozen Base model *itself* prompted with a fixed 3-shot **URIAL** stylistic prefix $P_{\text{URIAL}}$ (~800 tokens):
+
+1. **One-Time Self-Teacher Pass ($W_0$):** For each $(x_i, y_i) \in \mathcal{D}_{\text{sft}}$, run `[P_URIAL + format(x_i) + y_i]` through $W_0$. At every target layer $\ell \in \mathcal{L}_{\text{edit}}$ (e.g., $\ell \in \{8, 10, \dots, L-2\}$), cache the module output vectors $Y_\ell^{\text{URIAL}} \in \mathbb{R}^{d \times N_{\text{sft}}}$ strictly over the **final prompt token + response tokens** (aligning token-for-token with the bare template!).
+2. **Bottom-Up Cascade Loop ($\ell = \ell_{\min} \to \ell_{\max}$):**
+   For each layer $\ell \in \mathcal{L}_{\text{edit}}$:
+   * Run `[chat_template(x_i) + y_i]` through the *currently updated* model $W^{(<\ell)}$ to capture current module inputs $\tilde{H}_\ell^{\text{raw}} \in \mathbb{R}^{d_{\text{in}} \times N_{\text{sft}}}$.
+   * Run $\mathcal{D}_0$ through $W^{(<\ell)}$ to capture current protected base inputs $\tilde{H}_{0,\ell} \in \mathbb{R}^{d_{\text{in}} \times N_0}$.
+   * Compute target output residual: $\Delta Y_\ell = Y_\ell^{\text{URIAL}} - W_{0,\ell} \tilde{H}_\ell^{\text{raw}}$.
+   * Form token-normalized Gram matrices:
+     $$C_{\text{sft},\ell} = \frac{1}{N_{\text{sft}}} \tilde{H}_\ell^{\text{raw}} (\tilde{H}_\ell^{\text{raw}})^\top, \qquad C_{0,\ell} = \frac{1}{N_0} \tilde{H}_{0,\ell} \tilde{H}_{0,\ell}^\top, \qquad R_\ell = \frac{1}{N_{\text{sft}}} \tilde{H}_\ell^{\text{raw}} \Delta Y_\ell^\top$$
+   * Solve the **Protected Ridge ($\mathcal{O}_4$) Normal Equation** via `torch.linalg.solve`:
+     $$\left(C_{\text{sft},\ell} + \mu \, C_{0,\ell} + \gamma I_{d_{\text{in}}}\right) \Delta W_\ell^\top = R_\ell \quad \Longrightarrow \quad \Delta W_\ell = (\Delta W_\ell^\top)^\top$$
+   * *(Optional Low-Rank Regularization Test):* Truncate $\Delta W_\ell$ to top-$r$ SVD components ($r \in \{16, 64, \text{full}\}$) to check if low-rank regularization improves generalization over full-rank ridge.
+   * **Commit** $W_\ell \leftarrow W_{0,\ell} + \Delta W_\ell$ before advancing to layer $\ell + 1$!
+3. **Apply Circuit 2** (`lm_head` `<|im_end|>` Stop Gate) *last*, using the post-Circuit-3 final-layer states $\tilde{H}_+, \tilde{H}_-$ so the stop gate is perfectly calibrated to the updated residual stream!
+
+---
+
+## A.3 Track 1 Experiments & Baselines (~2 GPU-Hours on `Qwen2.5-3B-Base`)
+
+Compare **6 conditions** on $\mathcal{D}_{\text{chat\_eval}}$ (50 prompts) and $\mathcal{D}_{\text{col}}$ (`WikiText-2`, `MMLU`, `GSM8K`):
+1. **`Base-Raw`**: Untouched `Qwen2.5-3B-Base` with bare chat template.
+2. **`Base + StopGate Only`** (Circuit 2a vs. Circuit 2b): Isolates how much just adding `<|im_end|>` fixes the model.
+3. **`FWSP-SFT (Static Parallel)`**: Circuit 3 computed from stale $W_0$ activations (no cascade refresh) + Circuit 2.
+4. **`FWSP-SFT (Bottom-Up Cascade)`**: Full Circuit 1 + Cascade Circuit 3 (`o_proj` only vs. `down_proj` only vs. both) + Circuit 2.
+5. **`URIAL-3Shot (Prompt Upper Bound)`**: Frozen `Base` paying +800 prompt tokens on every query.
+6. **`LoRA-SFT (Gradient Reference)`**: Standard rank-8 LoRA trained with AdamW/backprop on the *exact same 128 examples* for 3 epochs.
+
+### Track 1 Measurements & Go/No-Go Criteria
+* **Metric 1 — Clean `<|im_end|>` Stop Rate (%):** Stops cleanly with `<|im_end|>` and **zero** hallucinated `"User:"`/`"Human:"` turn continuations (`max_new_tokens=512`). *GO Threshold:* **$\ge 80\%$** (vs. Base $\approx 0\%$).
+* **Metric 2 — Chat Helpfulness / Format Score:** Automated rubric score (1–5 via a local `Qwen2.5-7B-Instruct` judge or GPT/Claude spot-check + manual inspection of 20 responses). *GO Threshold:* Recovers **$\ge 75\%$** of the gap from `Base-Raw` to `URIAL-3Shot` / `LoRA-SFT`, and **clearly beats `Static Parallel`**.
+* **Metric 3 — Pretraining Preservation (Alignment Tax):** `WikiText-2` PPL ratio $\le 1.05\times$, `MMLU` drop $\le 1.5\text{ pp}$, `GSM8K` drop $\le 2.0\text{ pp}$ (expected to beat or match `LoRA-SFT`).
+* **Metric 4 — Compile Wall-Clock Time:** Expected **< 2–3 minutes** vs. LoRA-SFT training.
+
+---
+---
+
+# Part B: Mathematical Blueprint & Experiment to Verify Whether `Co-FWSP`'s $K \ge 2$ Problems Actually Occur
+
+This part makes **zero assumptions**. It directly measures whether Layer Crowding, Data-Metric Cross-Talk, and Nonlinear Cascade Drift actually break multi-task forward-only composition at $K = 2\dots 6$.
+
+## B.1 Models & $K = 6$ Objectively Scorable Tasks
+Run on **two widths** to catch width-dependent capacity effects: **`Qwen3.5-0.8B`** (narrow residual stream, $d=1024$) and **`Qwen2.5-3B-Base`** or **`Qwen3-4B`** ($d=2048\text{–}2560$).
+
+Select **$K = 6$ intermediate-layer tasks** with fast, exact-match scoring (`D_extract=64`, `D_cal=32`, `D_test=150` per task):
+* **4 ICL-to-Weights Tasks** (compile 5-shot minus 0-shot target activations at the final prompt token via protected $\mathcal{O}_4$ ridge on `mlp.down_proj` / `o_proj`):
+  * $T_1$: **Antonym Generation** (Word $\to$ Antonym)
+  * $T_2$: **Country $\to$ Capital**
+  * $T_3$: **Sentiment (`SST-2`)** (Review $\to$ Positive/Negative)
+  * $T_4$: **EN $\to$ FR Translation** (Word $\to$ French)
+* **2 Behavioral Contrast Tasks** (compile whitened mean-difference steering/ablation direction folded into `mlp.down_proj` / `o_proj`):
+  * $T_5$: **Sycophancy Resistance** (holding truth against user's false hint)
+  * $T_6$: **Concise / JSON Format Adherence** (1-line or strict JSON wrapper)
+
+*(Sanity Gate before running Diagnostics D1–D4: confirm every individual single-task edit achieves $\ge +15\text{ pp}$ gain over $W_0$ on `D_test` at its optimal single layer $\ell_k^*$.)*
+
+---
+
+## B.2 The 4 Direct Failure-Mode Verification Diagnostics (~2 GPU-Hours)
+
+### Diagnostic D1 — Testing Hypothesis 1: *Does Layer Crowding Actually Happen?*
+For each task $k \in \{1,\dots,6\}$, sweep every candidate layer $\ell \in \{4, 6, \dots, L-2\}$ independently:
+1. Compute the forward-pass **Protected Fisher SNR** at layer $\ell$:
+   $$J_{k,\ell} = \Delta\mu_{k,\ell}^\top \left(C_{0,\ell} + \gamma I\right)^{-1} \Delta\mu_{k,\ell}$$
+2. Apply the single-layer edit at layer $\ell$ and measure actual held-out gain $G_{k,\ell} = \text{Acc}_k(W_0 + \Delta W_{k,\ell}) - \text{Acc}_k(W_0)$ on `D_cal`.
+
+**Exact Numbers to Record:**
+* **Peak Layer Overlap Count:** How many of the 6 tasks land their peak layer $\ell_k^* = \arg\max_\ell G_{k,\ell}$ inside the exact same 3-layer window?
+* **Backup Layer Viability ($B_k$):** For each task $k$, count how many layers $\ell \neq \ell_k^*$ retain $G_{k,\ell} \ge 0.85 \, G_{k,\ell_k^*}$. *(If $B_k \ge 3$, Layer Routing has plenty of room to work; if $B_k = 0$, Layer Routing is mathematically impossible!)*
+* **SNR-to-Gain Correlation:** Spearman correlation $\rho(J_{k,\ell}, G_{k,\ell})$ across layers $\ell$. *(Tells us whether cheap activation SNR can drive Stage 2, or whether fast causal trial scoring is required.)*
+
+---
+
+### Diagnostic D2 — Testing Hypothesis 2: *Does Naive $K \ge 2$ Composition Actually Fail Due to Cross-Talk?*
+Using the verified single-task edits $\{\Delta W_1, \dots, \Delta W_6\}$ (each placed at its greedy peak layer $\ell_k^*$), sweep $K = 1, 2, 3, 4, 5, 6$ (averaged over 3 random task orderings) and measure:
+
+1. **Two Structural Conflict Matrices (logged before merging):**
+   * *Euclidean Cosine Overlap:* $C_{ab}^{\text{euc}} = \frac{|\langle \Delta W_a, \Delta W_b \rangle_F|}{\Vert \Delta W_a \Vert_F \Vert \Delta W_b \Vert_F}$
+   * *Functional Activation Cross-Talk:* $C_{ab}^{\text{func}} = \frac{\Vert \Delta W_a X_b \Vert_F}{\Vert W_0 X_b \Vert_F}$
+2. **Performance Retention Under 4 Progressive Regimes:**
+   * **Regime 1 (`Naive Sum`):** $W_0 + \sum_{k=1}^K \Delta W_k$
+   * **Regime 2 (`Parallel Independent FWSP`):** Each $\Delta W_k$ individually protects $\mathcal{D}_0$ via $C_{0,\ell}$, then summed.
+   * **Regime 3 (`Shared-Layer Orthogonalization — No Routing`):** Keep all tasks at their greedy peak layers $\ell_k^*$, and resolve shared layers via **both** (a) **F-TSV Data-Metric SVD** (`arXiv:2611.35082`), (b) **Continuous Multi-Task Ridge** $\left(\sum_k \Delta W_k C_{k,\ell}\right)\left(\sum_k C_{k,\ell} + \mu C_{0,\ell}\right)^{-1}$, and (c) **Discrete Joint Null-Space Projector** $(I - U_{\text{prot}} U_{\text{prot}}^\top)$ where $U_{\text{prot}} = \text{SVD}_{\text{top}}([U_{0,\ell}, \{U_{a,\ell}\}_{a \neq k}])$.
+   * **Regime 4 (`Stage-2 Layer-Routed`):** Route tasks to distinct high-viability layers ($\ell_k \neq \ell_{k'}$) using `scipy.optimize.milp` on the D1 utility matrix, then sum/orthogonalize.
+
+**Exact Numbers to Record:**
+* **Mean Oracle Retention Ratio:** $R(K) = \frac{1}{K}\sum_{k=1}^K \frac{\text{Gain}_k^{\text{composed}}}{\text{Gain}_k^{\text{single}}}$
+* **Worst-Task Retention:** $R_{\min}(K) = \min_{k \le K} \frac{\text{Gain}_k^{\text{composed}}}{\text{Gain}_k^{\text{single}}}$
+* **Collateral Damage:** `WikiText-2` PPL ratio $\text{PPL}/\text{PPL}_0$.
+
+---
+
+### Diagnostic D3 — Testing Hypothesis 3: *How Large Is Nonlinear Cascade Drift Across Layers?*
+Select two tasks placed at separated depths $\ell_1 < \ell_2$ (e.g., $\ell_1 = 10,\; \ell_2 = 20$), **AND** simultaneously log the exact same metrics across layers $\ell \in \{8\dots 28\}$ of **Track 1’s URIAL-to-Weights SFT**!
+
+After committing $W^{(1)} = W_0 + \Delta W_{\ell_1}$, compute three exact geometric drift diagnostics at downstream layer $\ell_2$:
+1. **Relative Activation Shift:**
+   $$\delta_{\text{act}}(\ell_2) = \frac{\Vert \tilde{X}_{\ell_2} - X_{\ell_2} \Vert_F}{\Vert X_{\ell_2} \Vert_F}$$
+2. **Task Subspace Rotation (Principal Angle):**
+   $$\theta_{\text{rot}}(\ell_2) = \arccos\!\left(\frac{|\langle u_{k,\ell_2},\, \tilde{u}_{k,\ell_2} \rangle|}{\Vert u_{k,\ell_2} \Vert_2 \Vert \tilde{u}_{k,\ell_2} \Vert_2}\right) \quad \text{(in degrees)}$$
+3. **Covariance Drift:**
+   $$\delta_{C}(\ell_2) = \frac{\Vert \tilde{C}_{0,\ell_2} - C_{0,\ell_2} \Vert_F}{\Vert C_{0,\ell_2} \Vert_F}$$
+
+Then compare **Static Parallel** ($\Delta W_{\ell_2}$ fit using stale $X_{\ell_2}, C_{0,\ell_2}$) vs. **Bottom-Up Cascade** ($\Delta W_{\ell_2}$ fit using refreshed $\tilde{X}_{\ell_2}, \tilde{C}_{0,\ell_2}$) directly on held-out `D_test` accuracy and PPL!
+
+---
+
+# Part C: The Objective Go / No-Go Decision Matrix
+
+After running this single ~4 GPU-hour Kaggle diagnostic suite, read off your numbers against this table—**zero guesswork, zero sunk-cost bias**:
+
+| Observed Diagnostic Result | Interpretation | Exact Paper Direction to Commit To |
+| :--- | :--- | :--- |
+| **Track 1 PASS** (Stop Rate $\ge 80\%$, Chat $\ge 75\%$ of URIAL/LoRA, PPL $\le 1.05\times$) **AND** Cascade beats Static SFT ($\delta_{\text{act}} > 10\%$ & clear quality win) **AND** Track 2 shows real $K \ge 2$ failure ($R_{\min} < 75\%$ for Naive/Parallel FWSP) | **Best-Case Jackpot!** Both Backprop-Free SFT and Cascade Multi-Circuit Composition are empirically verified! | **Flagship Paper:** *"Compositional Forward Weight-Space Compilation: Backprop-Free Superficial SFT & Multi-Task Circuit Linking"* — unified theory + SFT + $K$-scaling laws! |
+| **Track 1 PASS** (Clean `Base -> Chat` SFT in <3 min with zero forgetting), **BUT Track 2 shows Naive $K=6$ summing already retains $>93\%$** | Generic $K=6$ task collision is mild at 3B/4B width, **whereas** multi-layer `Base -> Chat` compilation is huge and undeniably useful! | **Kill generic Co-FWSP collision claims.** Go 100% into **Backprop-Free Superficial SFT (`Base -> Chat`)**: test across 4 base models, `<think>` mode compilation, multi-turn limits (`W_Q, W_K` analysis), and `LoRA-SFT` forgetting comparisons! |
+| **Track 1 FAILS** (e.g., URIAL-to-Weights breaks down during 150-token decoding due to attention routing), **BUT Track 2 PASSES** (Naive/Parallel FWSP drops $<75\%$ retention at $K=4\text{–}6$, while Layer Allocation + Cascade recovers $>90\%$) | Full autoregressive SFT exceeds linear write-matrix editing, while multi-task FWSP composition is a real, solved bottleneck! | Commit cleanly to **`Co-FWSP`** (Phase B: E1–E6) and include the SFT failure as a crisp **Representational / Attention-Routing Boundary** section! |
+| **BOTH Track 1 FAIL and Track 2 shows NO collision** | Forward-only SFT fails *and* naive multi-task FWSP already works effortlessly. | **Abort & Pivot immediately** after only 4 GPU-hours—you avoided a dead-end paper! |
+
+---
+
+### Execution Plan for This Diagnostic Suite (2 Tiny Kaggle Notebooks, ~4 GPU-Hrs Total)
+1. **`diag_1_fwsp_sft.ipynb` (~2 GPU-hrs on `Qwen2.5-3B-Base`):**
+   * Runs Circuit 1 (token anchoring) + Circuit 2a vs. 2b (`<|im_end|>` FisherGate vs. Margin-Targeted Ridge) + Circuit 3 (`Static` vs. `Cascade` URIAL-to-Weights on `o_proj` / `down_proj`) + `LoRA-SFT` baseline on the same 128 examples + logs Cascade Drift ($\delta_{\text{act}}, \delta_C$).
+2. **`diag_2_cofwsp_verify.ipynb` (~2 GPU-hrs on `Qwen3.5-0.8B` & `Qwen2.5-3B-Base`):**
+   * Runs Diagnostics **D1** (Layer crowding + SNR vs. causal gain), **D2** ($K=1 \to 6$ retention across Naive, Parallel FWSP, F-TSV/Ridge/Joint-Null, and Layer-Routed), and **D3** (2-layer cascade activation & subspace rotation).
