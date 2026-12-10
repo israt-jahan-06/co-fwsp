@@ -3,10 +3,98 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Sequence
 
 import torch
 from torch import Tensor
+
+
+@dataclass(frozen=True)
+class LowRankMetric:
+    """Thin-SVD representation of C = (1/N) X^T X + gamma * I_d."""
+
+    basis: Tensor        # [d, r] orthonormal right singular vectors
+    eigenvalues: Tensor  # [r] unshrunk eigenvalues S^2
+    gamma: float         # trace-scaled shrinkage
+    dim: int             # feature dimension d
+
+
+def fit_low_rank_metric(activations: Tensor, *, shrinkage: float = 0.05) -> LowRankMetric:
+    """Fit an uncentered shrunk second-moment metric without forming a d x d matrix."""
+    matrix = _float_matrix(activations, "activations")
+    n_samples, dim = matrix.shape
+    if n_samples == 0 or dim == 0:
+        raise ValueError("activations must have nonzero sample and feature dimensions")
+    if shrinkage < 0:
+        raise ValueError("shrinkage must be nonnegative")
+    scaled = matrix / math.sqrt(n_samples)
+    _, singular_values, vh = torch.linalg.svd(scaled, full_matrices=False)
+    eigenvalues = singular_values.square()
+    gamma = float(shrinkage * eigenvalues.sum().item() / dim) if shrinkage else 0.0
+    return LowRankMetric(
+        basis=vh.transpose(0, 1).contiguous(),
+        eigenvalues=eigenvalues,
+        gamma=max(gamma, 1e-12),
+        dim=dim,
+    )
+
+
+def apply_c0_power(
+    tensor: Tensor,
+    metric: LowRankMetric,
+    power: float,
+    *,
+    side: str = "right",
+) -> Tensor:
+    """Apply C^power to a matrix/vector via Woodbury/SVD without forming d x d."""
+    value = torch.as_tensor(tensor, dtype=torch.float32)
+    basis = metric.basis.to(device=value.device, dtype=torch.float32)
+    lam = metric.eigenvalues.to(device=value.device, dtype=torch.float32)
+    gamma = metric.gamma
+    base_scale = gamma ** power
+    delta_scale = (lam + gamma).clamp_min(1e-12).pow(power) - base_scale
+
+    if value.ndim == 1:
+        proj = value @ basis
+        return base_scale * value + (proj * delta_scale) @ basis.transpose(0, 1)
+    if value.ndim != 2:
+        raise ValueError("tensor must be 1D or 2D")
+    if side == "right":
+        if value.shape[1] != metric.dim:
+            raise ValueError(f"expected trailing dim {metric.dim}, got {value.shape[1]}")
+        proj = value @ basis
+        return base_scale * value + (proj * delta_scale) @ basis.transpose(0, 1)
+    if side == "left":
+        if value.shape[0] != metric.dim:
+            raise ValueError(f"expected leading dim {metric.dim}, got {value.shape[0]}")
+        proj = basis.transpose(0, 1) @ value
+        return base_scale * value + basis @ (delta_scale[:, None] * proj)
+    raise ValueError(f"side must be 'right' or 'left', got {side!r}")
+
+
+def woodbury_ridge_solve(
+    rhs: Tensor,
+    task_activations: Tensor,
+    background_metric: LowRankMetric,
+    *,
+    mu: float = 1.0,
+) -> Tensor:
+    """Solve X @ (S_task + mu * C_0) = rhs via Woodbury in O(N_task^3 + d * r_0 * N_task)."""
+    if mu <= 0:
+        raise ValueError("mu must be positive")
+    rhs_m = _float_matrix(rhs, "rhs")
+    x_task = _float_matrix(task_activations, "task_activations")
+    n_t, dim = x_task.shape
+    if rhs_m.shape[1] != dim or dim != background_metric.dim:
+        raise ValueError("incompatible feature dimensions for woodbury_ridge_solve")
+    u = x_task.transpose(0, 1) / math.sqrt(n_t)  # [d, N_t]
+    a_inv_rhs = apply_c0_power(rhs_m, background_metric, -1.0, side="right") / mu
+    a_inv_u = apply_c0_power(u, background_metric, -1.0, side="left") / mu  # [d, N_t]
+    inner = torch.eye(n_t, dtype=torch.float32, device=rhs_m.device) + u.transpose(0, 1) @ a_inv_u
+    rhs_u = a_inv_rhs @ u  # [out, N_t]
+    solved_inner = torch.linalg.solve(inner.transpose(0, 1), rhs_u.transpose(0, 1)).transpose(0, 1)
+    return a_inv_rhs - solved_inner @ a_inv_u.transpose(0, 1)
 
 
 def _float_matrix(value: Tensor, name: str) -> Tensor:
@@ -71,14 +159,32 @@ def fisher_snr(
     return (mean_delta @ inverse @ mean_delta) / positive.shape[1]
 
 
-def metric_overlap(first_basis: Tensor, second_basis: Tensor) -> Tensor:
-    """Normalized overlap between column subspaces in a shared whitened metric."""
+def metric_overlap(
+    first_basis: Tensor,
+    second_basis: Tensor,
+    *,
+    metric: Tensor | LowRankMetric | None = None,
+    eigenvalue_floor: float = 1e-6,
+) -> Tensor:
+    """Normalized overlap between column subspaces, optionally whitened by metric^(1/2)."""
     first = _float_matrix(first_basis, "first_basis")
     second = _float_matrix(second_basis, "second_basis")
     if first.shape[0] != second.shape[0]:
         raise ValueError("bases must have the same feature dimension")
     if min(first.shape[1], second.shape[1]) == 0:
         raise ValueError("bases must each contain at least one vector")
+    if metric is not None:
+        if isinstance(metric, LowRankMetric):
+            first = apply_c0_power(first, metric, 0.5, side="left")
+            second = apply_c0_power(second, metric, 0.5, side="left")
+        else:
+            cov = _float_matrix(metric, "metric")
+            if cov.shape != (first.shape[0], first.shape[0]):
+                raise ValueError("metric covariance has an incompatible shape")
+            evals, evecs = torch.linalg.eigh(cov)
+            half = (evecs * evals.clamp_min(eigenvalue_floor).sqrt()) @ evecs.T
+            first = half @ first
+            second = half @ second
     first_q, _ = torch.linalg.qr(first, mode="reduced")
     second_q, _ = torch.linalg.qr(second, mode="reduced")
     overlap = (first_q.transpose(0, 1) @ second_q).square().sum()
@@ -184,6 +290,24 @@ def whitened_protected_projection(
     whitened_edit = update @ metric_root
     protected_component = (whitened_edit @ orthonormal_basis) @ orthonormal_basis.T
     return (whitened_edit - protected_component) @ metric_inverse_root
+
+
+def fast_whitened_projection(
+    edit: Tensor,
+    protected_basis: Tensor,
+    metric: LowRankMetric,
+) -> Tensor:
+    """Fast O(d_out * d_in * r) whitened null-space projection using LowRankMetric."""
+    update = _float_matrix(edit, "edit")
+    basis = _float_matrix(protected_basis, "protected_basis")
+    if basis.shape[0] != metric.dim or update.shape[1] != metric.dim:
+        raise ValueError("protected basis or edit has an incompatible dimension")
+    if basis.shape[1] == 0:
+        return update
+    orthonormal_basis, _ = torch.linalg.qr(basis, mode="reduced")
+    whitened_edit = apply_c0_power(update, metric, 0.5, side="right")
+    protected_component = (whitened_edit @ orthonormal_basis) @ orthonormal_basis.transpose(0, 1)
+    return apply_c0_power(whitened_edit - protected_component, metric, -0.5, side="right")
 
 
 def relative_activation_shift(before: Tensor, after: Tensor, *, epsilon: float = 1e-12) -> Tensor:

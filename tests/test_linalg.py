@@ -3,8 +3,11 @@ import torch
 from cofwsp.allocation import allocate_layers
 from cofwsp.linalg import (
     activation_covariance,
+    apply_c0_power,
     entanglement_residual,
+    fast_whitened_projection,
     fisher_snr,
+    fit_low_rank_metric,
     invariance_gate,
     joint_protected_basis,
     metric_overlap,
@@ -12,6 +15,7 @@ from cofwsp.linalg import (
     relative_activation_shift,
     ridge_merge,
     whitened_protected_projection,
+    woodbury_ridge_solve,
 )
 
 
@@ -97,3 +101,45 @@ def test_layer_allocator_keeps_tasks_together_when_utility_dominates():
     allocation = allocate_layers(utilities, overlaps, overlap_penalty=2.0)
     assert allocation.layers == (0, 0)
     assert allocation.objective == 18.0
+
+
+def test_low_rank_metric_apply_c0_power_matches_dense():
+    gen = torch.Generator().manual_seed(11)
+    bg = torch.randn((12, 24), generator=gen)
+    mat = torch.randn((8, 24), generator=gen)
+    dense_cov = activation_covariance(bg, shrinkage=0.05)
+    metric = fit_low_rank_metric(bg, shrinkage=0.05)
+    evals, evecs = torch.linalg.eigh(dense_cov)
+    for power in (-1.0, -0.5, 0.5):
+        dense_pow = (evecs * evals.pow(power)) @ evecs.T
+        torch.testing.assert_close(apply_c0_power(mat, metric, power, side="right"), mat @ dense_pow, atol=1e-4, rtol=1e-4)
+
+
+def test_woodbury_and_fast_projection_match_dense():
+    gen = torch.Generator().manual_seed(23)
+    bg = torch.randn((16, 20), generator=gen)
+    x_task = torch.randn((10, 20), generator=gen)
+    rhs = torch.randn((6, 20), generator=gen)
+    metric = fit_low_rank_metric(bg, shrinkage=0.05)
+    dense_c0 = activation_covariance(bg, shrinkage=0.05)
+    dense_st = activation_covariance(x_task, shrinkage=0.0)
+    solved_fast = woodbury_ridge_solve(rhs, x_task, metric, mu=2.0)
+    solved_dense = torch.linalg.solve((dense_st + 2.0 * dense_c0).T, rhs.T).T
+    torch.testing.assert_close(solved_fast, solved_dense, atol=1e-4, rtol=1e-4)
+
+    prot = torch.linalg.eigh(dense_c0)[1][:, -4:]
+    proj_fast = fast_whitened_projection(rhs, prot, metric)
+    proj_dense = whitened_protected_projection(rhs, prot, dense_c0)
+    torch.testing.assert_close(proj_fast, proj_dense, atol=1e-4, rtol=1e-4)
+
+
+def test_metric_overlap_with_metric_is_non_constant_for_distinct_bases():
+    gen = torch.Generator().manual_seed(31)
+    bg = torch.randn((24, 16), generator=gen)
+    cov = activation_covariance(bg, shrinkage=0.05)
+    b1 = torch.eye(16, 4)
+    b2 = torch.cat([torch.zeros((4, 4)), torch.eye(4), torch.zeros((8, 4))], dim=0)
+    ov_dense = metric_overlap(b1, b2, metric=cov)
+    ov_lr = metric_overlap(b1, b2, metric=fit_low_rank_metric(bg, shrinkage=0.05))
+    torch.testing.assert_close(ov_dense, ov_lr, atol=1e-4, rtol=1e-4)
+    assert ov_dense.item() < 0.99
